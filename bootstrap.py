@@ -8,11 +8,36 @@ import time
 import urllib.request
 import zipfile
 
-REPO_RAW = "https://raw.githubusercontent.com/noorapp50-sudo/ytdlp-page/main/"
-CACHE_BUST = "?v=" + str(int(time.time()))
+REPO = "noorapp50-sudo/ytdlp-page"
+API = "https://api.github.com/repos/" + REPO + "/contents/"
 APP_DIR = "/app"
 YTDLP = "/opt/yt-dlp/yt-dlp"
 DENO = "/opt/deno/deno"
+
+
+def fetch_repo_file(name, path, tries=5):
+    """Fetch a file from the repo through the GitHub contents API (no CDN cache)."""
+    import base64 as _b64
+    import json as _json
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(API + name,
+                                         headers={"User-Agent": "curl/8.5",
+                                                  "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                meta = _json.load(r)
+            data = _b64.b64decode(meta["content"])
+            if len(data) > 500:
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                return path
+        except Exception as exc:
+            print("repo fetch failed:", name, exc, flush=True)
+        time.sleep(2 + i * 3)
+    # fall back to the raw endpoint
+    dl("https://raw.githubusercontent.com/" + REPO + "/main/" + name + "?v=" +
+       str(int(time.time())), path)
+    return path
 
 
 def dl(url, path, tries=5):
@@ -32,7 +57,7 @@ def dl(url, path, tries=5):
 def main():
     os.makedirs(APP_DIR, exist_ok=True)
     for name in ("app.py", "index.html"):
-        dl(REPO_RAW + name + CACHE_BUST, os.path.join(APP_DIR, name))
+        fetch_repo_file(name, os.path.join(APP_DIR, name))
     print("app files ok", flush=True)
 
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
