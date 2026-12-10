@@ -132,6 +132,17 @@ def fmt_eta(v):
     return "" if v in ("", "NA", "None") else v
 
 
+EST_MBPS = {2160: 14.0, 1440: 6.0, 1080: 3.0, 720: 1.8, 480: 1.0,
+            360: 0.75, 240: 0.55, 144: 0.40}
+
+
+def est_size(duration, h):
+    try:
+        return int(float(duration or 0) * EST_MBPS.get(h, 0) * 1000000 / 8)
+    except Exception:
+        return 0
+
+
 def video_qualities(info):
     """Exact per-quality size (video + best audio) for one video."""
     out = {}
@@ -208,7 +219,15 @@ def api_info():
 
     if info.get("_type") == "playlist":
         entries = flat_entries(info)
+        totals = {str(h): 0 for h in EST_MBPS}
+        for e in entries:
+            e["est"] = {}
+            for h in EST_MBPS:
+                v = est_size(e.get("duration"), h)
+                e["est"][str(h)] = v
+                totals[str(h)] += v
         return jsonify({
+            "totals": totals,
             "kind": "playlist",
             "title": info.get("title") or "قائمة تشغيل",
             "uploader": info.get("uploader") or info.get("channel") or "",
@@ -334,6 +353,40 @@ def api_sizes():
                       "created": time.time()}
     threading.Thread(target=run_sizes, args=(jid, entries), daemon=True).start()
     return jsonify(id=jid, total=len(entries))
+
+
+@app.post("/api/sample")
+def api_sample():
+    data = request.get_json(silent=True) or {}
+    items = [it for it in (data.get("items") or []) if it.get("url")][:4]
+    out = {}
+
+    def one(it):
+        try:
+            info = run_json(["--no-playlist", "--flat-playlist", it["url"]], timeout=90)
+        except Exception:
+            return
+        audio = 0
+        vs = {}
+        for f in info.get("formats") or []:
+            size = f.get("filesize") or f.get("filesize_approx") or 0
+            if not size:
+                continue
+            if f.get("vcodec") in (None, "none"):
+                audio = max(audio, size)
+            elif f.get("height"):
+                vs[f["height"]] = max(vs.get(f["height"], 0), size)
+        rec = {}
+        for h in QUALITIES:
+            c = [sz for hh, sz in vs.items() if hh <= h]
+            if c:
+                rec[str(h)] = max(c) + audio
+        out[it.get("id") or it["url"]] = {"sizes": rec,
+                                          "duration": info.get("duration") or 0}
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(one, items))
+    return jsonify(entries=out)
 
 
 @app.get("/api/sizes/<jid>")
