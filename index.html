@@ -179,7 +179,13 @@ async function analyze(){
     const d = await r.json();
     if (!r.ok || d.error) { out.innerHTML=''; showErr(d.error || 'مش قادر أحلّل اللينك.'); return; }
     S.info = d;
-    if (d.kind === 'playlist') { S.plQ = 1080; renderPlaylist(d); loadSizes(d.url); }
+    if (d.kind === 'playlist') {
+      S.plQ = 1080;
+      S.est = {totals: d.totals || {}, entries: {}};
+      (d.entries || []).forEach(e => { S.est.entries[e.id] = e.est || {}; });
+      S.factor = null;
+      renderPlaylist(d); calibrate(d);
+    }
     else { S.mode = 'video'; S.height = (d.qualities[0]||{}).height || 0; renderVideo(d); }
   } catch(e) {
     out.innerHTML=''; showErr('النت قطع أو السيرفر مش بيرد. جرّب تاني.');
@@ -220,7 +226,13 @@ function renderVideo(d){
   if (d.playlist) $('#plBtn').onclick = () => {
     fetch('/api/info', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({url: d.playlist.url})})
-      .then(r => r.json()).then(p => { if (p.kind === 'playlist') { S.info = p; S.plQ = 1080; renderPlaylist(p); loadSizes(p.url); } });
+      .then(r => r.json()).then(p => { if (p.kind === 'playlist') {
+        S.info = p; S.plQ = 1080;
+        S.est = {totals: p.totals || {}, entries: {}};
+        (p.entries || []).forEach(e => { S.est.entries[e.id] = e.est || {}; });
+        S.factor = null;
+        renderPlaylist(p); calibrate(p);
+      } });
   };
   showDock();
 }
@@ -256,8 +268,9 @@ function bindOpts(d){
 function dockText(){
   const d = S.info; if (!d) return null;
   if (d.kind === 'playlist') {
-    const tot = S.sizes && S.sizes.totals ? S.sizes.totals[String(S.plQ)] : 0;
-    return {title: 'القائمة كاملة · ' + S.plQ + 'p', sub: tot ? MB(tot) + ' · ' + d.count + ' فيديو' : d.count + ' فيديو', label: 'حمّل ZIP'};
+    const tot = (S.est && S.est.totals) ? S.est.totals[String(S.plQ)] : 0;
+    const shown = tot ? '≈ ' + MB(tot * factorFor(S.plQ)) : '';
+    return {title: 'القائمة كاملة · ' + S.plQ + 'p', sub: [shown, d.count + ' فيديو'].filter(Boolean).join(' · '), label: 'حمّل ZIP'};
   }
   if (S.mode === 'audio') {
     const a = (d.audio||{})[S.afmt] || '';
@@ -294,19 +307,18 @@ function renderPlaylist(d){
      + (d.uploader ? '<span class="dot"></span><span>'+esc(d.uploader)+'</span>' : '')
      + '</div></div></div>';
 
-  h += '<div class="sec"><span>اختار الجودة</span><span id="szStat">بحسب الأحجام…</span></div>';
+  h += '<div class="sec"><span>اختار الجودة</span><span id="szStat">الحجم التقديري</span></div>';
   h += '<div class="qbar">';
   qs.forEach(q => {
     h += '<button class="tile'+(q===S.plQ?' on':'')+'" data-plq="'+q+'"><b>'+q+'p</b><span data-tot="'+q+'">—</span></button>';
   });
   h += '</div>';
-  h += '<div class="prog"><i id="szBar"></i></div>';
 
   h += '<div class="sec"><span>الفيديوهات</span><span id="szDone"></span></div><div class="plist" id="plist">';
   (d.entries||[]).forEach((e,i) => {
     h += '<div class="prow"><div class="n">'+(i+1)+'</div>'
        + (e.thumb ? '<img src="'+esc(e.thumb)+'" loading="lazy" alt="">' : '')
-       + '<div class="t">'+esc(e.title)+'</div><div class="s" data-row="'+esc(e.id)+'">—</div></div>';
+       + '<div class="t">'+esc(e.title)+'</div><div class="s" data-row="'+esc(e.id)+'">'+estStr(e.id)+'</div></div>';
   });
   h += '</div></div><div id="job"></div>';
   out.innerHTML = h;
@@ -315,50 +327,64 @@ function renderPlaylist(d){
     out.querySelectorAll('[data-plq]').forEach(x => x.classList.toggle('on', +x.dataset.plq === S.plQ));
     paintSizes(); showDock();
   });
+  paintSizes();
   showDock();
 }
 
-async function loadSizes(url){
-  try {
-    const r = await fetch('/api/sizes', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({url})});
-    const j = await r.json();
-    if (!r.ok || j.error) { $('#szStat').textContent = 'الأحجام مش متاحة'; return; }
-    pollSizes(j.id);
-  } catch(e){ $('#szStat').textContent = 'الأحجام مش متاحة'; }
+function factorFor(h){
+  if (!S.factor) return 1;
+  const f = S.factor[String(h)];
+  return (f && f > 0.2 && f < 5) ? f : 1;
 }
 
-function pollSizes(id){
-  clearInterval(S.poll);
-  const tick = async () => {
-    let j; try { const r = await fetch('/api/sizes/' + id); j = await r.json(); } catch(e){ return; }
-    if (!j || j.error) { clearInterval(S.poll); return; }
-    const bar = $('#szBar'); if (!bar) { clearInterval(S.poll); return; }
-    bar.style.width = (j.pct||0) + '%';
-    $('#szStat').textContent = j.status === 'done' ? 'الحجم الكلي' : 'بحسب الأحجام… ' + j.done + '/' + j.total;
-    $('#szDone').textContent = j.status === 'done' ? j.total + ' فيديو' : '';
-    S.sizes = j;
-    paintSizes();
-    if (j.status === 'done') { clearInterval(S.poll); showDock(); }
-  };
-  tick();
-  S.poll = setInterval(tick, 1200);
+function estStr(id){
+  const e = (S.est && S.est.entries) ? S.est.entries[id] : null;
+  if (!e) return '—';
+  const v = e[String(S.plQ)];
+  if (!v) return '—';
+  return '≈ ' + MB(v * factorFor(S.plQ));
 }
 
 function paintSizes(){
-  const j = S.sizes; if (!j || !j.totals) return;
+  if (!S.est) return;
   out.querySelectorAll('[data-tot]').forEach(el => {
-    const v = j.totals[el.dataset.tot];
-    el.textContent = v ? MB(v) : '—';
+    const v = (S.est.totals || {})[el.dataset.tot];
+    el.textContent = v ? '≈ ' + MB(v * factorFor(el.dataset.tot)) : '—';
   });
   const d = S.info; if (!d) return;
-  (d.entries||[]).forEach(e => {
-    const rec = (j.entries||{})[e.id];
-    const el = out.querySelector('[data-row="'+CSS.escape(e.id)+'"]');
-    if (!el) return;
-    const v = rec && rec.sizes ? rec.sizes[String(S.plQ)] : 0;
-    el.textContent = v ? MB(v) : '—';
+  (d.entries || []).forEach(e => {
+    const el = out.querySelector('[data-row="' + CSS.escape(e.id) + '"]');
+    if (el) el.textContent = estStr(e.id);
   });
   showDock();
+}
+
+/* Cheap calibration: probe up to 3 real entries, learn a per-quality factor,
+   rescale every estimate. Nothing waits on this. */
+async function calibrate(d){
+  const ents = (d.entries || []).filter(e => e.url && e.duration);
+  if (!ents.length) return;
+  const picks = [ents[0], ents[Math.floor(ents.length/2)], ents[ents.length-1]]
+    .filter((e,i,a) => a.findIndex(x => x.id === e.id) === i);
+  try {
+    const r = await fetch('/api/sample', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({items: picks.map(e => ({id:e.id, url:e.url}))})});
+    const j = await r.json();
+    const out2 = j.entries || {};
+    const sums = {}; const ns = {};
+    picks.forEach(e => {
+      const rec = out2[e.id]; if (!rec || !rec.sizes) return;
+      Object.keys(rec.sizes).forEach(h => {
+        const est = (e.est || {})[h]; if (!est) return;
+        const ratio = rec.sizes[h] / est;
+        if (!(ratio > 0.2 && ratio < 5)) return;
+        sums[h] = (sums[h] || 0) + ratio; ns[h] = (ns[h] || 0) + 1;
+      });
+    });
+    const f = {};
+    Object.keys(sums).forEach(h => { f[h] = sums[h] / ns[h]; });
+    if (Object.keys(f).length) { S.factor = f; paintSizes(); }
+  } catch(e) { /* estimates stay */ }
 }
 
 /* ------------------------------------------------ jobs */
