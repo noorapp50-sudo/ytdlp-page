@@ -8,8 +8,8 @@ import time
 import urllib.request
 import zipfile
 
-REPO_RAW = ("https://raw.githubusercontent.com/noorapp50-sudo/ytdlp-page/main/"
-            "?v=" + str(int(time.time())))
+REPO_RAW = "https://raw.githubusercontent.com/noorapp50-sudo/ytdlp-page/main/"
+CACHE_BUST = "?v=" + str(int(time.time()))
 APP_DIR = "/app"
 YTDLP = "/opt/yt-dlp/yt-dlp"
 DENO = "/opt/deno/deno"
@@ -32,7 +32,7 @@ def dl(url, path, tries=5):
 def main():
     os.makedirs(APP_DIR, exist_ok=True)
     for name in ("app.py", "index.html"):
-        dl(REPO_RAW + "&f=" + name, os.path.join(APP_DIR, name))
+        dl(REPO_RAW + name + CACHE_BUST, os.path.join(APP_DIR, name))
     print("app files ok", flush=True)
 
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
