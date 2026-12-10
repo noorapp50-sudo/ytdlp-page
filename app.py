@@ -41,6 +41,26 @@ app = Flask(__name__)
 JOBS = {}
 SIZES = {}
 LOCK = threading.Lock()
+PROBE_SEM = threading.BoundedSemaphore(2)   # memory cap: 1 GB container
+DL_SEM = threading.BoundedSemaphore(1)
+ACCESS_KEY = os.environ.get("ACCESS_KEY", "")
+
+
+@app.before_request
+def _gate():
+    if not ACCESS_KEY or request.path == "/healthz":
+        return None
+    if request.cookies.get("k") == ACCESS_KEY or request.args.get("k") == ACCESS_KEY:
+        return None
+    return ("Private", 403)
+
+
+@app.after_request
+def _setkey(resp):
+    if ACCESS_KEY and request.args.get("k") == ACCESS_KEY:
+        resp.set_cookie("k", ACCESS_KEY, max_age=31536000, httponly=True,
+                        secure=True, samesite="Lax")
+    return resp
 
 ERR_MAP = [
     ("Sign in to confirm", "يوتيوب رفض الطلب (تحقق تسجيل الدخول). جرّب تاني بعد شوية."),
@@ -86,8 +106,9 @@ def base_cmd(args, cookies=True):
 
 
 def run_json(args, timeout=180):
-    proc = subprocess.run(base_cmd(["-J", "--no-progress"] + args),
-                          capture_output=True, text=True, timeout=timeout)
+    with PROBE_SEM:
+        proc = subprocess.run(base_cmd(["-J", "--no-progress"] + args),
+                              capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(human_err(proc.stderr))
     try:
@@ -174,7 +195,9 @@ def video_qualities(info):
 
 @app.get("/healthz")
 def healthz():
-    return jsonify(ok=True, cookies=HAS_COOKIES, ytdlp=os.path.exists(YTDLP))
+    du = shutil.disk_usage(ROOT)
+    return jsonify(ok=True, cookies=HAS_COOKIES, ytdlp=os.path.exists(YTDLP),
+                   disk_free_gb=round(du.free / 1e9, 1))
 
 
 def entry_thumb(e):
@@ -358,7 +381,7 @@ def api_sizes():
 @app.post("/api/sample")
 def api_sample():
     data = request.get_json(silent=True) or {}
-    items = [it for it in (data.get("items") or []) if it.get("url")][:4]
+    items = [it for it in (data.get("items") or []) if it.get("url")][:3]
     out = {}
 
     def one(it):
@@ -384,7 +407,7 @@ def api_sample():
         out[it.get("id") or it["url"]] = {"sizes": rec,
                                           "duration": info.get("duration") or 0}
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=2) as ex:
         list(ex.map(one, items))
     return jsonify(entries=out)
 
@@ -406,7 +429,13 @@ def job_update(jid, **kw):
 
 
 def run_job(jid, workdir, url, kind, height, afmt):
-    job_update(jid, status="running")
+    job_update(jid, status="queued", speed="في الدور…")
+    with DL_SEM:
+        _run_job(jid, workdir, url, kind, height, afmt)
+
+
+def _run_job(jid, workdir, url, kind, height, afmt):
+    job_update(jid, status="running", speed="")
     is_pl = kind.startswith("playlist")
     is_audio = kind in ("audio", "playlist_audio")
     outtmpl = "%(title).150B.%(ext)s"
