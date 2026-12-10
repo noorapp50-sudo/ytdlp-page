@@ -45,17 +45,15 @@ PROBE_SEM = threading.BoundedSemaphore(2)   # memory cap: 1 GB container
 DL_SEM = threading.BoundedSemaphore(1)
 import hashlib
 import hmac
-PASS_SHA256 = os.environ.get("PASS_SHA256", "")      # sha256 hex of the password
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
+ENROLL_HASH = os.environ.get("ENROLL_HASH", "")     # sha256 of a one-time token
+ENROLL_EXP = float(os.environ.get("ENROLL_EXP", "0") or 0)
+ENROLL_USED = set()
 FAILS = {}
-LOGIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
+LOCKED_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d17;color:#fff;font-family:system-ui">
-<form method=post action=/login style="width:min(340px,88vw);display:grid;gap:14px">
-<h2 style="margin:0">ادخل الباسورد</h2>
-<input name=p type=password autofocus autocomplete=current-password style="padding:16px;border-radius:14px;border:1px solid #333;background:#151826;color:#fff;font-size:18px">
-<button style="padding:16px;border-radius:14px;border:0;background:linear-gradient(90deg,#8b5cf6,#3b82f6);color:#fff;font-size:18px">دخول</button>
-<div style="color:#ff6b6b">%s</div></form></body></html>"""
+<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d17;color:#fff;font-family:system-ui;text-align:center">
+<div><h2>الموقع خاص</h2><p style="color:#9aa">محتاج لينك دخول لمرة واحدة.</p></div></body></html>"""
 
 
 def _tok():
@@ -64,33 +62,34 @@ def _tok():
 
 @app.before_request
 def _gate():
-    if request.path in ("/healthz", "/login"):
+    if request.path in ("/healthz", "/enroll"):
         return None
-    if PASS_SHA256 and SESSION_SECRET and hmac.compare_digest(
-            request.cookies.get("s", ""), _tok()):
+    if SESSION_SECRET and hmac.compare_digest(request.cookies.get("s", ""), _tok()):
         return None
     if request.path == "/":
-        return LOGIN_HTML % ("" if PASS_SHA256 else "الموقع مقفول لحد ما يتحط باسورد."), 401
+        return LOCKED_HTML, 401
     return ("Private", 403)
 
 
-@app.post("/login")
-def login():
+@app.get("/enroll")
+def enroll():
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0]
     n, t = FAILS.get(ip, (0, 0))
     if n >= 5 and time.time() - t < 300:
-        return LOGIN_HTML % "محاولات كتير. استنى ٥ دقايق.", 429
-    pw = request.form.get("p", "")
-    ok = PASS_SHA256 and SESSION_SECRET and hmac.compare_digest(
-        hashlib.sha256(pw.encode()).hexdigest(), PASS_SHA256)
+        return LOCKED_HTML, 429
+    tok = request.args.get("t", "")
+    h = hashlib.sha256(tok.encode()).hexdigest()
+    ok = (SESSION_SECRET and ENROLL_HASH and time.time() < ENROLL_EXP and
+          h not in ENROLL_USED and hmac.compare_digest(h, ENROLL_HASH))
     if not ok:
         FAILS[ip] = (n + 1, time.time())
-        return LOGIN_HTML % "الباسورد غلط.", 401
-    FAILS.pop(ip, None)
+        return LOCKED_HTML, 401
+    ENROLL_USED.add(h)
     resp = app.make_response(("", 303))
     resp.headers["Location"] = "/"
     resp.set_cookie("s", _tok(), max_age=2592000, httponly=True, secure=True,
                     samesite="Lax")
+    resp.headers["Referrer-Policy"] = "no-referrer"
     return resp
 
 
