@@ -43,24 +43,56 @@ SIZES = {}
 LOCK = threading.Lock()
 PROBE_SEM = threading.BoundedSemaphore(2)   # memory cap: 1 GB container
 DL_SEM = threading.BoundedSemaphore(1)
-ACCESS_KEY = os.environ.get("ACCESS_KEY", "")
+import hashlib
+import hmac
+PASS_SHA256 = os.environ.get("PASS_SHA256", "")      # sha256 hex of the password
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
+FAILS = {}
+LOGIN_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d17;color:#fff;font-family:system-ui">
+<form method=post action=/login style="width:min(340px,88vw);display:grid;gap:14px">
+<h2 style="margin:0">ادخل الباسورد</h2>
+<input name=p type=password autofocus autocomplete=current-password style="padding:16px;border-radius:14px;border:1px solid #333;background:#151826;color:#fff;font-size:18px">
+<button style="padding:16px;border-radius:14px;border:0;background:linear-gradient(90deg,#8b5cf6,#3b82f6);color:#fff;font-size:18px">دخول</button>
+<div style="color:#ff6b6b">%s</div></form></body></html>"""
+
+
+def _tok():
+    return hmac.new(SESSION_SECRET.encode(), b"ok", hashlib.sha256).hexdigest()
 
 
 @app.before_request
 def _gate():
-    if not ACCESS_KEY or request.path == "/healthz":
+    if request.path in ("/healthz", "/login"):
         return None
-    if request.cookies.get("k") == ACCESS_KEY or request.args.get("k") == ACCESS_KEY:
+    if PASS_SHA256 and SESSION_SECRET and hmac.compare_digest(
+            request.cookies.get("s", ""), _tok()):
         return None
+    if request.path == "/":
+        return LOGIN_HTML % ("" if PASS_SHA256 else "الموقع مقفول لحد ما يتحط باسورد."), 401
     return ("Private", 403)
 
 
-@app.after_request
-def _setkey(resp):
-    if ACCESS_KEY and request.args.get("k") == ACCESS_KEY:
-        resp.set_cookie("k", ACCESS_KEY, max_age=31536000, httponly=True,
-                        secure=True, samesite="Lax")
+@app.post("/login")
+def login():
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0]
+    n, t = FAILS.get(ip, (0, 0))
+    if n >= 5 and time.time() - t < 300:
+        return LOGIN_HTML % "محاولات كتير. استنى ٥ دقايق.", 429
+    pw = request.form.get("p", "")
+    ok = PASS_SHA256 and SESSION_SECRET and hmac.compare_digest(
+        hashlib.sha256(pw.encode()).hexdigest(), PASS_SHA256)
+    if not ok:
+        FAILS[ip] = (n + 1, time.time())
+        return LOGIN_HTML % "الباسورد غلط.", 401
+    FAILS.pop(ip, None)
+    resp = app.make_response(("", 303))
+    resp.headers["Location"] = "/"
+    resp.set_cookie("s", _tok(), max_age=2592000, httponly=True, secure=True,
+                    samesite="Lax")
     return resp
+
 
 ERR_MAP = [
     ("Sign in to confirm", "يوتيوب رفض الطلب (تحقق تسجيل الدخول). جرّب تاني بعد شوية."),
