@@ -52,8 +52,12 @@ ENROLL_USED = set()
 FAILS = {}
 LOCKED_HTML = """<!doctype html><html lang=ar dir=rtl><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d17;color:#fff;font-family:system-ui;text-align:center">
-<div><h2>الموقع خاص</h2><p style="color:#9aa">محتاج لينك دخول لمرة واحدة.</p></div></body></html>"""
+<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d17;color:#fff;font-family:system-ui">
+<form method=post action=/enroll style="width:min(340px,88vw);display:grid;gap:14px">
+<h2 style="margin:0">ادخل كود الدخول</h2>
+<input name=c autofocus autocomplete=off autocapitalize=characters spellcheck=false style="padding:16px;border-radius:14px;border:1px solid #333;background:#151826;color:#fff;font-size:20px;letter-spacing:3px;text-align:center">
+<button style="padding:16px;border-radius:14px;border:0;background:linear-gradient(90deg,#8b5cf6,#3b82f6);color:#fff;font-size:18px">دخول</button>
+<div style="color:#ff6b6b">%s</div></form></body></html>"""
 
 
 def _tok():
@@ -67,29 +71,31 @@ def _gate():
     if SESSION_SECRET and hmac.compare_digest(request.cookies.get("s", ""), _tok()):
         return None
     if request.path == "/":
-        return LOCKED_HTML, 401
+        return LOCKED_HTML % "", 401
     return ("Private", 403)
 
 
-@app.get("/enroll")
+@app.post("/enroll")
 def enroll():
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0]
     n, t = FAILS.get(ip, (0, 0))
     if n >= 5 and time.time() - t < 300:
-        return LOCKED_HTML, 429
-    tok = request.args.get("t", "")
-    h = hashlib.sha256(tok.encode()).hexdigest()
-    ok = (SESSION_SECRET and ENROLL_HASH and time.time() < ENROLL_EXP and
-          h not in ENROLL_USED and hmac.compare_digest(h, ENROLL_HASH))
+        return LOCKED_HTML % "محاولات كتير. استنى ٥ دقايق.", 429
+    code = re.sub(r"[^A-Z0-9]", "", request.form.get("c", "").upper())
+    h = hashlib.sha256(code.encode()).hexdigest()
+    with LOCK:
+        ok = bool(SESSION_SECRET and ENROLL_HASH and time.time() < ENROLL_EXP and
+                  h not in ENROLL_USED and hmac.compare_digest(h, ENROLL_HASH))
+        if ok:
+            ENROLL_USED.add(h)
     if not ok:
         FAILS[ip] = (n + 1, time.time())
-        return LOCKED_HTML, 401
-    ENROLL_USED.add(h)
+        return LOCKED_HTML % "الكود غلط أو خلص.", 401
+    FAILS.pop(ip, None)
     resp = app.make_response(("", 303))
     resp.headers["Location"] = "/"
     resp.set_cookie("s", _tok(), max_age=2592000, httponly=True, secure=True,
                     samesite="Lax")
-    resp.headers["Referrer-Policy"] = "no-referrer"
     return resp
 
 
@@ -228,7 +234,7 @@ def video_qualities(info):
 def healthz():
     du = shutil.disk_usage(ROOT)
     return jsonify(ok=True, cookies=HAS_COOKIES, ytdlp=os.path.exists(YTDLP),
-                   disk_free_gb=round(du.free / 1e9, 1))
+                   disk_free_gb=round(du.free / 1e9, 1), enrolled=bool(ENROLL_USED))
 
 
 def entry_thumb(e):
